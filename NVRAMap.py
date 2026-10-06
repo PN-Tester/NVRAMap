@@ -2,6 +2,7 @@
 # Created by : PN-TESTER
 
 import argparse
+import bisect
 import os
 import re
 import struct
@@ -86,6 +87,7 @@ class HiiSetting:
     step: int
     var_store: Optional[VarStore] = None
     current_value: Optional[int] = None
+    form_title: str = ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -262,35 +264,40 @@ def _iter_ffs_sections(sec_data: bytes) -> List[Tuple[int, int, int]]:
     return results
 
 
-def _iter_ffs_files(fv_data: bytes, hdr_len: int) -> List[Tuple[bytes, bytes]]:
-    results = []
+def _walk_ffs(fv_data: bytes, hdr_len: int) -> List[Tuple[int, int, int]]:
+    """Walk FFS files; return (file_offset, header_len, file_size) per file.
+
+    Free space is only assumed when the *entire* 24-byte header is erased.
+    Checking just the first byte is wrong: a GUID may legitimately start with
+    0xFF, and pad files commonly use the all-0xFF GUID -- skipping those
+    misaligns the walk and every later "file" is garbage.
+    """
+    out: List[Tuple[int, int, int]] = []
     pos = (hdr_len + 7) & ~7
     n   = len(fv_data)
     itr = 0
-
+    erased = b"\xff" * 24
     while pos < n - 24 and itr < 65536:
         itr += 1
-
-        if fv_data[pos] == 0xFF:
+        if fv_data[pos:pos+24] == erased:
             skip = pos + 8
-            while skip < n and fv_data[skip] == 0xFF:
+            while skip + 24 <= n and fv_data[skip:skip+24] == erased:
                 skip += 8
-            if skip >= n:
+            if skip + 24 > n:
                 break
             pos = skip
             continue
 
-        raw_size_b = fv_data[pos+20:pos+23]
-        raw_size   = raw_size_b[0] | (raw_size_b[1]<<8) | (raw_size_b[2]<<16)
-        ffs_attrs  = fv_data[pos+19]
-        ffs_type   = fv_data[pos+18]
-
-        large_file = (raw_size == _FFS_SIZE_LARGE) or bool(ffs_attrs & 0x01)
-
+        raw_size  = fv_data[pos+20] | (fv_data[pos+21] << 8) | (fv_data[pos+22] << 16)
+        ffs_attrs = fv_data[pos+19]
+        # FFS3 large files: FFS_ATTRIB_LARGE_FILE set and the 24-bit size unused
+        # (0 or 0xFFFFFF).  Bit 0 alone is not enough -- it had other meanings
+        # in older FFS revisions.
+        large_file = (raw_size == _FFS_SIZE_LARGE) or (bool(ffs_attrs & 0x01) and raw_size == 0)
         if large_file:
             if pos + 32 > n:
                 break
-            raw_size  = u64(fv_data, pos + 24) if pos + 32 <= n else 0
+            raw_size  = u64(fv_data, pos + 24)
             hdr_bytes = 32
         else:
             hdr_bytes = 24
@@ -299,16 +306,17 @@ def _iter_ffs_files(fv_data: bytes, hdr_len: int) -> List[Tuple[bytes, bytes]]:
             pos += 8
             continue
 
-        if ffs_type in (0x00, 0xF0, 0xFF):
-            pos += (raw_size + 7) & ~7
-            continue
-
-        guid_bytes = fv_data[pos : pos+16]
-        payload    = fv_data[pos+hdr_bytes : pos+raw_size]
-        results.append((guid_bytes, payload))
-
+        out.append((pos, hdr_bytes, raw_size))
         pos += (raw_size + 7) & ~7
+    return out
 
+
+def _iter_ffs_files(fv_data: bytes, hdr_len: int) -> List[Tuple[bytes, bytes]]:
+    results = []
+    for pos, hdr_bytes, raw_size in _walk_ffs(fv_data, hdr_len):
+        if fv_data[pos+18] in (0x00, 0xF0, 0xFF):
+            continue
+        results.append((fv_data[pos:pos+16], fv_data[pos+hdr_bytes:pos+raw_size]))
     return results
 
 
@@ -541,46 +549,10 @@ def _find_all_fvs(data: bytes) -> List[Tuple[int, int, int]]:
 
 
 def _iter_ffs_files_with_offsets(fv_data: bytes, hdr_len: int) -> List[int]:
-    """Return the FV-relative byte offset of each payload returned by _iter_ffs_files.
-
-    The returned list is parallel to _iter_ffs_files(fv_data, hdr_len): entry i
-    is the byte offset *within fv_data* where the i-th FFS file's payload starts.
-    This lets callers feed fv_data[offset:] directly to LZMA even when the
-    compressed stream spans beyond the FFS file boundary.
-    """
-    offsets: List[int] = []
-    pos = (hdr_len + 7) & ~7
-    n   = len(fv_data)
-    itr = 0
-    while pos < n - 24 and itr < 65536:
-        itr += 1
-        if fv_data[pos] == 0xFF:
-            skip = pos + 8
-            while skip < n and fv_data[skip] == 0xFF:
-                skip += 8
-            if skip >= n:
-                break
-            pos = skip
-            continue
-        raw_size_b = fv_data[pos+20:pos+23]
-        raw_size   = raw_size_b[0] | (raw_size_b[1] << 8) | (raw_size_b[2] << 16)
-        ffs_attrs  = fv_data[pos+19]
-        large_file = (raw_size == _FFS_SIZE_LARGE) or bool(ffs_attrs & 0x01)
-        if large_file:
-            if pos + 32 > n:
-                break
-            raw_size  = u64(fv_data, pos + 24) if pos + 32 <= n else 0
-            hdr_bytes = 32
-        else:
-            hdr_bytes = 24
-        ffs_type = fv_data[pos+18]
-        if raw_size < hdr_bytes or raw_size > (n - pos):
-            pos += 8
-            continue
-        if ffs_type not in (0x00, 0xF0, 0xFF):
-            offsets.append(pos + hdr_bytes)   # payload starts here in fv_data
-        pos += (raw_size + 7) & ~7
-    return offsets
+    """Return the FV-relative payload offset of each file _iter_ffs_files returns
+    (parallel list; both are built from _walk_ffs so they cannot drift apart)."""
+    return [pos + hdr_bytes for pos, hdr_bytes, _ in _walk_ffs(fv_data, hdr_len)
+            if fv_data[pos+18] not in (0x00, 0xF0, 0xFF)]
 
 
 def _extract_from_decompressed(decompressed: bytes,
@@ -694,17 +666,8 @@ def _hii_candidates_from_blobs(blobs: List[Tuple[str, bytes]]) -> List[Tuple[str
         if not form_pkgs:
             continue
 
-        best_strings: Dict[int, str] = {}
-        best_lang = ""
-        if string_pkgs:
-            en_pkgs = [p for p in string_pkgs if p[3].startswith("en")]
-            chosen  = max(en_pkgs if en_pkgs else string_pkgs, key=lambda x: len(x[2]))
-            best_strings = chosen[2]
-            best_lang    = chosen[3]
-
-        all_lines: List[str] = []
-        for off, plen in form_pkgs:
-            all_lines.extend(parse_form_package(blob, off, plen, best_strings))
+        all_lines, best_lang, n_strings = _render_forms_with_matched_strings(
+            blob, string_pkgs, form_pkgs)
 
         ifr_text = "\n".join(all_lines)
         if not _RE_SETTING.search(ifr_text):
@@ -714,7 +677,7 @@ def _hii_candidates_from_blobs(blobs: List[Tuple[str, bytes]]) -> List[Tuple[str
         candidates.append((label, blob, ifr_text, best_lang, len(all_lines)))
         if DEBUG:
             print(f"[dbg]   ✓ HII: {label}  "
-                  f"forms={len(form_pkgs)}  strings={len(best_strings)}  "
+                  f"forms={len(form_pkgs)}  strings={n_strings}  "
                   f"settings≈{n_settings}  lang={best_lang}")
 
     def _real_settings(ifr_text: str) -> int:
@@ -851,6 +814,14 @@ def find_hii_efi_in_firmware(fw_data: bytes) -> List[Tuple[str, bytes, str, str]
         return sum(1 for m in _RE_SETTING.finditer(c[2])
                    if not m.group(2).startswith('<str#'))
 
+    # The same module is often reached twice (bare PE image and the FFS payload
+    # wrapping it).  Identical IFR means identical settings, so keep one copy,
+    # preferring the smallest blob (the bare PE).
+    candidates.sort(key=lambda x: len(x[1]))
+    by_ifr: Dict[str, Tuple[str, bytes, str, str, int]] = {}
+    for c in candidates:
+        by_ifr.setdefault(c[2], c)
+    candidates = list(by_ifr.values())
     candidates.sort(key=lambda x: (_real_count(x), x[4]), reverse=True)
     return [(lbl, blob, ifr, lang) for lbl, blob, ifr, lang, _ in candidates]
 
@@ -1330,6 +1301,46 @@ def find_packages(data: bytes) -> Tuple[List[Tuple[int,int,Dict[int,str],str]], 
     return string_pkgs, form_pkgs
 
 
+def _render_forms_with_matched_strings(data: bytes, string_pkgs, form_pkgs) -> Tuple[List[str], str, int]:
+    """Render every form package against the string package that belongs to it.
+
+    A blob may be a whole decompressed firmware volume holding many modules,
+    each with its own string package.  Applying one global string package to
+    every form leaves most prompts as <str#N> (or resolves them to the wrong
+    text).  For each form we pick the nearest English string package that
+    resolves >= 90% of the string IDs the form references; failing that, the
+    one with the best coverage.
+    Returns (lines, language_of_first_choice, total_strings_used).
+    """
+    en_pkgs = [p for p in string_pkgs if p[3].lower().startswith("en")]
+    pool = en_pkgs if en_pkgs else list(string_pkgs)
+    all_lines: List[str] = []
+    lang_used = ""
+    used = 0
+    for off, plen in form_pkgs:
+        chosen: Dict[int, str] = {}
+        if pool:
+            raw_lines = parse_form_package(data, off, plen, {})
+            ids = {int(m) for m in re.findall(r"<str#(\d+)>", "\n".join(raw_lines))}
+            def coverage(pk):
+                return (sum(1 for i in ids if i in pk[2]) / len(ids)) if ids else 0.0
+            scored = [(coverage(pk), abs(pk[0] - off), pk) for pk in pool]
+            good = [t for t in scored if t[0] >= 0.9]
+            if good:
+                best = min(good, key=lambda t: t[1])[2]
+            else:
+                best = max(scored, key=lambda t: (t[0], -t[1]))[2]
+            chosen = best[2]
+            if not lang_used:
+                lang_used = best[3]
+            used += len(chosen)
+            if DEBUG:
+                print(f"    Form @{off:#x}: {len(ids)} string refs -> string pkg @{best[0]:#x} "
+                      f"(coverage {coverage(best):.0%}, distance {abs(best[0]-off):#x})")
+        all_lines.extend(parse_form_package(data, off, plen, chosen))
+    return all_lines, lang_used, used
+
+
 def extract_ifr(efi_path: str) -> str:
     data = Path(efi_path).read_bytes()
     gprint(f"[*] Scanning {len(data):,} bytes for HII packages...")
@@ -1340,18 +1351,7 @@ def extract_ifr(efi_path: str) -> str:
         sys.exit(1)
     if not string_pkgs:
         gwarn(f"[!] No string packages found — settings will show as <str#N>")
-    best_strings: Dict[int, str] = {}
-    if string_pkgs:
-        en_pkgs = [p for p in string_pkgs if p[3].startswith("en")]
-        candidates = en_pkgs if en_pkgs else string_pkgs
-        best_strings = max(candidates, key=lambda x: len(x[2]))[2]
-        gprint(f"[+] Using string package with {len(best_strings)} strings")
-    all_lines: List[str] = []
-    for idx, (off, plen) in enumerate(form_pkgs):
-        lines = parse_form_package(data, off, plen, best_strings)
-        all_lines.extend(lines)
-        if DEBUG:
-            print(f"    Form package {idx}: offset={off:#x}, length={plen:#x}, lines={len(lines)}")
+    all_lines, _, _ = _render_forms_with_matched_strings(data, string_pkgs, form_pkgs)
     return "\n".join(all_lines)
 
 
@@ -1368,9 +1368,16 @@ _RE_VARSTORE = re.compile(
     re.IGNORECASE,
 )
 
+# A quoted IFR string may itself contain quotes and line breaks (help text such
+# as: This "BIOS only" feature...).  Strings therefore end at the structural
+# separator that follows them, and may not run into the next IFR statement.
+_IFR_STMT = (r'\n\t*(?-i:OneOf|OneOfOption|CheckBox|Numeric|Action|Ref|Text|Subtitle|End|'
+             r'SuppressIf|GrayOutIf|DisableIf|Form|FormSet|Default|VarStore|VarStoreEfi)\b')  # case-sensitive: help text may say "Checkbox ..."
+_IFR_STR  = r'((?:(?!' + _IFR_STMT + r').)*?)'
+
 _RE_SETTING = re.compile(
-    r'(OneOf|CheckBox|Numeric|Action)\s+Prompt:\s*"([^"]*)"'
-    r'(?:,\s*Help:\s*"([^"]*)")?'
+    r'(?<![A-Za-z])(OneOf|CheckBox|Numeric|Action)\s+Prompt:\s*"' + _IFR_STR + r'"'
+    r'(?:,\s*Help:\s*"' + _IFR_STR + r'")?'
     r',\s*QuestionFlags:\s*0x([0-9A-Fa-f]+)'
     r',\s*QuestionId:\s*0x([0-9A-Fa-f]+)'
     r',\s*VarStoreId:\s*0x([0-9A-Fa-f]+)'
@@ -1380,8 +1387,16 @@ _RE_SETTING = re.compile(
     r'(?:,\s*Min:\s*0x([0-9A-Fa-f]+))?'
     r'(?:,\s*Max:\s*0x([0-9A-Fa-f]+))?'
     r'(?:,\s*Step:\s*0x([0-9A-Fa-f]+))?',
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
+
+_RE_FORMSET = re.compile(r'(?m)^\t*FormSet\s+Guid:')
+_RE_FORM    = re.compile(r'(?m)^\t*Form\s+FormId:\s*0x[0-9A-Fa-f]+,\s*Title:\s*"([^"\n]*)"')
+
+
+def _clean_str(text: str) -> str:
+    """Collapse line breaks / whitespace runs inside an IFR string for display."""
+    return re.sub(r'\s*[\r\n]+\s*', ' ', text or "")
 
 
 def parse_varstores(ifr_text: str) -> Dict[int, VarStore]:
@@ -1393,66 +1408,64 @@ def parse_varstores(ifr_text: str) -> Dict[int, VarStore]:
         attrs = int(m.group(3), 16) if m.group(3) else 0x7
         size  = int(m.group(4), 16) if m.group(4) else 0
         name  = m.group(5) or ""
-        if name in seen_names:
+        ident = f"{name}|{guid}"
+        if ident in seen_names:
             continue
-        vs = VarStore(guid=guid, var_store_id=vsid, attributes=attrs, size=size, name=name)
         if vsid not in stores:
-            stores[vsid] = vs
-            seen_names[name] = vsid
+            key = vsid
         else:
-            synthetic = 0x10000 + len(seen_names)
-            while synthetic in stores:
-                synthetic += 1
-            stores[synthetic] = vs
-            seen_names[name] = synthetic
+            key = 0x10000 + len(seen_names)
+            while key in stores:
+                key += 1
+        # var_store_id must equal the dict key: settings, the option lookup and
+        # the editor all use it to find *this* store.  Keeping the raw id for a
+        # re-keyed duplicate made two different stores share an id, so their
+        # settings evicted each other and edits could hit the wrong variable.
+        stores[key] = VarStore(guid=guid, var_store_id=key, attributes=attrs, size=size, name=name)
+        seen_names[ident] = key
     return stores
 
 
 def _build_vsid_context(ifr_text: str) -> List[Tuple[int, int, str, str]]:
-    result = []
+    """VarStore declarations in text order.  FormSet starts are recorded as
+    vsid -1 markers: VarStoreIds are only unique within one FormSet, and with
+    several modules in play the same id (0x1, 0x2, ...) is reused many times."""
+    result = [(m.start(), vsid_marker, "", "") for m in _RE_FORMSET.finditer(ifr_text)
+              for vsid_marker in (-1,)]
     for m in _RE_VARSTORE.finditer(ifr_text):
         guid = m.group(1).upper()
         vsid = int(m.group(2), 16)
         name = m.group(5) or ""
         result.append((m.start(), vsid, name, guid))
+    result.sort(key=lambda t: t[0])
     return result
 
 
 def _resolve_vsid_at(pos: int, vsid: int,
                      context: List[Tuple[int, int, str, str]],
                      stores: Dict[int, VarStore]) -> Optional[VarStore]:
-    best_name = None
+    best = None
     for cpos, cvid, cname, cguid in context:
         if cpos > pos:
             break
-        if cvid == vsid:
-            best_name = cname
-    if best_name is None:
+        if cvid == -1:            # new FormSet: earlier declarations are out of scope
+            best = None
+        elif cvid == vsid:
+            best = (cname, cguid)
+    if best is None:
         return stores.get(vsid)
     for vs in stores.values():
-        if vs.name == best_name:
+        if vs.name == best[0] and vs.guid.upper() == best[1]:
+            return vs
+    for vs in stores.values():
+        if vs.name == best[0]:
             return vs
     return stores.get(vsid)
 
 
-_RE_ONEOF_HEADER = re.compile(
-    r'OneOf\s+Prompt:\s*"[^"]*"'
-    r'.*?VarStoreId:\s*0x([0-9A-Fa-f]+)'
-    r'.*?VarOffset:\s*0x([0-9A-Fa-f]+)',
-    re.IGNORECASE,
-)
-
 _RE_ONEOF_OPTION = re.compile(
-    r'OneOfOption\s+Option:\s*"([^"]*)"'
-    r',\s*Value:\s*0x([0-9A-Fa-f]+)',
+    r'OneOfOption\s+Option:\s*"([^\n]*?)",\s*Value:\s*0x([0-9A-Fa-f]+)',
     re.IGNORECASE,
-)
-
-_SCOPE_OPENERS = (
-    "CheckBox ", "Numeric ", "Action ", "Ref ",
-    "GrayOutIf", "SuppressIf", "DisableIf", "InconsistentIf",
-    "NoSubmitIf", "Form ", "FormSet", "OrderedList",
-    "Date ", "Time ", "String ", "OneOf ",
 )
 
 
@@ -1467,77 +1480,54 @@ def _label_quality(lbl: str) -> int:
 def parse_oneof_options(ifr_text: str,
                         stores: Optional[Dict[int, "VarStore"]] = None,
                         ) -> Dict[Tuple[str, int], Dict[int, str]]:
+    """Map (store name or GUID, offset) -> {value: label} for every OneOf.
+
+    Headers are located with _RE_SETTING, the same regex and therefore the same
+    text positions grep_settings uses, so both resolve the VarStore identically.
+    The IFR dump is indented by nesting depth: a OneOf at depth k closes with
+    the first "End" at depth k, and every OneOfOption before that belongs to it
+    (including ones nested under SuppressIf).  This avoids tracking quote parity,
+    which breaks on strings that contain quotes or line breaks.
+    """
     _stores  = stores or {}
     _context = _build_vsid_context(ifr_text)
-
-    logical_lines: List[str] = []
-    in_string = False
-    for raw in ifr_text.splitlines():
-        if in_string:
-            logical_lines[-1] = logical_lines[-1].rstrip() + " " + raw.strip()
-        else:
-            logical_lines.append(raw)
-        in_string = (raw.count('"') % 2 == 1) != in_string
-
-    line_char_offsets: List[int] = []
-    pos = 0
-    raw_lines = ifr_text.splitlines(keepends=True)
-    raw_idx = 0
-    in_str2 = False
-    for logical in logical_lines:
-        line_char_offsets.append(pos)
-        start_pos = pos
-        while raw_idx < len(raw_lines):
-            raw = raw_lines[raw_idx]
-            pos += len(raw)
-            raw_idx += 1
-            in_str2 = (raw.rstrip('\n\r').count('"') % 2 == 1) != in_str2
-            if not in_str2:
-                break
-
     result: Dict[Tuple[str, int], Dict[int, str]] = {}
-    i = 0
-    while i < len(logical_lines):
-        line = logical_lines[i]
-        hm = _RE_ONEOF_HEADER.search(line)
-        if hm:
-            raw_vs_id = int(hm.group(1), 16)
-            vs_off    = int(hm.group(2), 16)
-            char_pos  = line_char_offsets[i] if i < len(line_char_offsets) else 0
-            resolved  = _resolve_vsid_at(char_pos, raw_vs_id, _context, _stores)
-            if resolved:
-                guid = resolved.name if resolved.name else resolved.guid.upper()
-            else:
-                guid = f"VSID:{raw_vs_id:#x}"
-            key       = (guid, vs_off)
+    end_res: Dict[int, "re.Pattern"] = {}
 
-            opts: Dict[int, str] = {}
-            depth = 1
-            i += 1
-            while i < len(logical_lines) and depth > 0:
-                l = logical_lines[i]; stripped = l.strip()
-                if depth == 1:
-                    om = _RE_ONEOF_OPTION.search(l)
-                    if om:
-                        val = int(om.group(2), 16); opts[val] = om.group(1)
-                if stripped.startswith("End"):
-                    depth -= 1
-                elif not stripped.startswith("OneOfOption") and any(
-                    stripped.startswith(kw) for kw in _SCOPE_OPENERS
-                ):
-                    depth += 1
-                i += 1
-            if opts:
-                if key in result:
-                    for val, label in opts.items():
-                        existing = result[key].get(val)
-                        if existing is None or _label_quality(label) > _label_quality(existing):
-                            result[key][val] = label
-                else:
-                    result[key] = opts
+    for m in _RE_SETTING.finditer(ifr_text):
+        if m.group(1).lower() != "oneof":
             continue
-        i += 1
+        line_start = ifr_text.rfind("\n", 0, m.start()) + 1
+        depth = len(ifr_text[line_start:m.start()]) - len(ifr_text[line_start:m.start()].lstrip("\t"))
+        end_re = end_res.get(depth)
+        if end_re is None:
+            end_re = end_res[depth] = re.compile(r"\n\t{%d}End\b" % depth)
+        em = end_re.search(ifr_text, m.end())
+        body = ifr_text[m.end(): em.start() if em else len(ifr_text)]
 
+        opts: Dict[int, str] = {}
+        for om in _RE_ONEOF_OPTION.finditer(body):
+            val = int(om.group(2), 16)
+            if val not in opts or _label_quality(om.group(1)) > _label_quality(opts[val]):
+                opts[val] = _clean_str(om.group(1))
+        if not opts:
+            continue
+
+        raw_vs_id = int(m.group(6), 16)
+        vs_off    = int(m.group(7), 16)
+        resolved  = _resolve_vsid_at(m.start(), raw_vs_id, _context, _stores)
+        if resolved:
+            store_key = resolved.name if resolved.name else resolved.guid.upper()
+        else:
+            store_key = f"VSID:{raw_vs_id:#x}"
+        key = (store_key, vs_off)
+        if key in result:
+            for val, label in opts.items():
+                existing = result[key].get(val)
+                if existing is None or _label_quality(label) > _label_quality(existing):
+                    result[key][val] = label
+        else:
+            result[key] = opts
     return result
 
 
@@ -1567,18 +1557,65 @@ def decode_value(val: Optional[int], options: Optional[Dict[int, str]],
                  widget_type: str = "") -> str:
     if val is None:
         return "unknown"
+    if widget_type.lower() == "numeric":
+        return str(val)
     if options:
         label = options.get(val, "unknown")
-        return label if label != "" else "unknown"
+        return label if label.strip() else "unknown"
     return "unknown"
 
 
+def _term_matches(term: str, text: str) -> bool:
+    """Case-insensitive term match on word boundaries.
+
+    The term must start at a word boundary, and must not run on into a
+    lowercase continuation of an ordinary word.  So "Intel" matches "Intel(R)",
+    "Intel®" and "IntelSST" but not "Intelligent"; "DMA" matches "DMAr" and
+    "Kernel DMA Protection".  Terms containing non-word characters
+    (e.g. "VT-d") are matched literally at a word start.
+    """
+    t = term.strip()
+    if not t:
+        return True
+    for m in re.finditer(re.escape(t), text, re.IGNORECASE):
+        i, j = m.start(), m.end()
+        if i > 0 and text[i-1].isalnum():
+            # allow camelCase boundaries such as "HpDma"
+            if not (text[i-1].islower() and text[i].isupper()):
+                continue
+        if j < len(text) and text[j].isalpha() and text[j].islower() and text[j-1].islower():
+            continue
+        return True
+    return False
+
+
 def grep_settings(ifr_text: str, terms: List[str],
-                  stores: Optional[Dict[int, VarStore]] = None) -> List[HiiSetting]:
+                  stores: Optional[Dict[int, VarStore]] = None,
+                  search_help: bool = False) -> List[HiiSetting]:
+    """Find settings whose prompt matches any term (help text too if search_help).
+
+    The number of settings that matched only through their help text is stored
+    on the function as grep_settings.help_only_count so callers can hint at it.
+    """
     results:    List[HiiSetting]          = []
     key_to_idx: Dict[Tuple[int,int], int] = {}
     _stores  = stores or {}
     _context = _build_vsid_context(ifr_text)
+    _forms   = [(m.start(), _clean_str(m.group(1))) for m in _RE_FORM.finditer(ifr_text)]
+    _formset_starts = [m.start() for m in _RE_FORMSET.finditer(ifr_text)]
+    _form_pos = [p for p, _ in _forms]
+    active = [t for t in terms if t.strip()]
+    help_only: Set[Tuple[int, int]] = set()
+
+    def _form_at(pos: int) -> str:
+        k = bisect.bisect_right(_form_pos, pos) - 1
+        if k < 0:
+            return ""
+        # a form only encloses the question if no new FormSet began in between
+        fs = bisect.bisect_right(_formset_starts, pos) - 1
+        if fs >= 0 and _formset_starts[fs] > _forms[k][0]:
+            return ""
+        return _forms[k][1]
 
     def _prompt_quality(prompt: str, help_text: str) -> int:
         if prompt.startswith('<str#'):
@@ -1586,7 +1623,9 @@ def grep_settings(ifr_text: str, terms: List[str],
         return 2 if prompt != help_text else 1
 
     for m in _RE_SETTING.finditer(ifr_text):
-        widget    = m.group(1); prompt = m.group(2); help_text = m.group(3) or ""
+        widget    = m.group(1)
+        prompt    = _clean_str(m.group(2))
+        help_text = _clean_str(m.group(3) or "")
         q_flags   = int(m.group(4), 16); q_id = int(m.group(5), 16)
         vs_id     = int(m.group(6), 16); vs_off = int(m.group(7), 16)
         flags     = int(m.group(8), 16)
@@ -1594,14 +1633,24 @@ def grep_settings(ifr_text: str, terms: List[str],
         min_v     = int(m.group(10), 16)  if m.group(10) else 0
         max_v     = int(m.group(11), 16)  if m.group(11) else 1
         step      = int(m.group(12), 16)  if m.group(12) else 0
-        if terms and terms != [""] and not any(t.lower() in (prompt + " " + help_text).lower() for t in terms):
-            continue
-        resolved_vs = _resolve_vsid_at(m.start(), vs_id, _context, _stores)
+        resolved_vs = None
+        if active:
+            if not any(_term_matches(t, prompt) for t in active):
+                if any(_term_matches(t, help_text) for t in active):
+                    resolved_vs = _resolve_vsid_at(m.start(), vs_id, _context, _stores)
+                    help_only.add((resolved_vs.var_store_id if resolved_vs else vs_id, vs_off))
+                    if not search_help:
+                        continue
+                else:
+                    continue
+        if resolved_vs is None:
+            resolved_vs = _resolve_vsid_at(m.start(), vs_id, _context, _stores)
         store_key = resolved_vs.var_store_id if resolved_vs else vs_id
         s = HiiSetting(widget_type=widget, prompt=prompt, help_text=help_text,
                        question_flags=q_flags, question_id=q_id,
                        var_store_id=store_key, var_offset=vs_off,
-                       flags=flags, size=size, min_val=min_v, max_val=max_v, step=step)
+                       flags=flags, size=size, min_val=min_v, max_val=max_v, step=step,
+                       form_title=_form_at(m.start()))
         s.var_store = resolved_vs
         key = (store_key, vs_off)
         if key in key_to_idx:
@@ -1611,6 +1660,8 @@ def grep_settings(ifr_text: str, terms: List[str],
         else:
             key_to_idx[key] = len(results)
             results.append(s)
+    # a setting that also matched by prompt elsewhere is not "help only"
+    grep_settings.help_only_count = len(help_only - set(key_to_idx)) if not search_help else 0
     return results
 
 
@@ -1703,9 +1754,12 @@ def reverse_lookup(ifr_text: str, stores: Dict[int, VarStore],
     if not matching_vsids: return []
     results: List[HiiSetting] = []
     off_to_idx: Dict[int, int] = {}
+    _context = _build_vsid_context(ifr_text)
+    _forms   = [(m.start(), _clean_str(m.group(1))) for m in _RE_FORM.finditer(ifr_text)]
+    _form_pos = [p for p, _ in _forms]
     def _prompt_quality(p, h): return 0 if p == h else 1
     for m in _RE_SETTING.finditer(ifr_text):
-        widget    = m.group(1); prompt = m.group(2); help_text = m.group(3) or ""
+        widget    = m.group(1); prompt = _clean_str(m.group(2)); help_text = _clean_str(m.group(3) or "")
         q_flags   = int(m.group(4), 16); q_id = int(m.group(5), 16)
         vs_id     = int(m.group(6), 16); vs_off = int(m.group(7), 16)
         flags     = int(m.group(8), 16)
@@ -1713,12 +1767,16 @@ def reverse_lookup(ifr_text: str, stores: Dict[int, VarStore],
         min_v     = int(m.group(10), 16)  if m.group(10) else 0
         max_v     = int(m.group(11), 16)  if m.group(11) else 1
         step      = int(m.group(12), 16)  if m.group(12) else 0
-        if vs_id not in matching_vsids: continue
+        # VarStoreIds are per-FormSet; resolve in scope rather than comparing raw ids
+        resolved = _resolve_vsid_at(m.start(), vs_id, _context, stores)
+        if resolved is None or resolved.var_store_id not in matching_vsids: continue
+        k = bisect.bisect_right(_form_pos, m.start()) - 1
         s = HiiSetting(widget_type=widget, prompt=prompt, help_text=help_text,
                        question_flags=q_flags, question_id=q_id,
-                       var_store_id=vs_id, var_offset=vs_off,
-                       flags=flags, size=size, min_val=min_v, max_val=max_v, step=step)
-        s.var_store = stores.get(vs_id)
+                       var_store_id=resolved.var_store_id, var_offset=vs_off,
+                       flags=flags, size=size, min_val=min_v, max_val=max_v, step=step,
+                       form_title=_forms[k][1] if k >= 0 else "")
+        s.var_store = resolved
         if vs_off in off_to_idx:
             existing = results[off_to_idx[vs_off]]
             if _prompt_quality(prompt, help_text) > _prompt_quality(existing.prompt, existing.help_text):
@@ -1782,24 +1840,26 @@ def print_settings_table(settings, stores, title="SETTINGS", oneof_options=None)
     for i, s in enumerate(settings):
         vs = s.var_store or stores.get(s.var_store_id)
         store_name = vs.name if vs else f"0x{s.var_store_id:X}"
-        display = s.prompt if (not s.help_text or len(s.prompt) <= len(s.help_text)) else s.help_text
+        display = s.prompt.strip() or s.help_text.strip() or f"(QuestionId 0x{s.question_id:X})"
         setting_name = display if len(display) <= 44 else display[:43] + "…"
+        menu = (s.form_title or "").strip()
+        menu = menu if len(menu) <= 28 else menu[:27] + "…"
         val_str = _fmt_value(s.current_value, s.size)
         opts = _resolve_opts(s.widget_type, oneof_options, s.var_store_id, s.var_offset, s.var_store)
-        decoded = decode_value(s.current_value, opts)
-        rows.append([str(i + 1), setting_name, store_name, f"0x{s.var_offset:X}", val_str, decoded])
-    headers = ["#", "Setting", "Store", "Offset", "Value", "Status"]
+        decoded = decode_value(s.current_value, opts, s.widget_type)
+        rows.append([str(i + 1), setting_name, menu, store_name, f"0x{s.var_offset:X}", val_str, decoded])
+    headers = ["#", "Setting", "Menu", "Store", "Offset", "Value", "Status"]
     rs = [[str(c) for c in row] for row in rows]
     w  = _col_w(rs, headers)
     fmt = "  ".join(f"{{:<{x}}}" for x in w)
     sep = "  ".join("─" * x for x in w)
     tlines = [fmt.format(*headers), sep]
     for row in rs:
-        val = row[4]; status = row[5]
-        vp = f"{val:<{w[4]}}"; sp = f"{status:<{w[5]}}"
-        row[4] = f"{C_WARN}{vp}{C_RST}" if val == "NOT FOUND" else f"{C_OK}{vp}{C_RST}"
-        row[5] = f"{C_GREY}{sp}{C_RST}" if status == "unknown" else f"{C_STATUS}{sp}{C_RST}"
-        tlines.append("  ".join(f"{row[j]:<{w[j]}}" for j in range(4)) + "  " + row[4] + "  " + row[5])
+        val = row[5]; status = row[6]
+        vp = f"{val:<{w[5]}}"; sp = f"{status:<{w[6]}}"
+        row[5] = f"{C_WARN}{vp}{C_RST}" if val == "NOT FOUND" else f"{C_OK}{vp}{C_RST}"
+        row[6] = f"{C_GREY}{sp}{C_RST}" if status == "unknown" else f"{C_STATUS}{sp}{C_RST}"
+        tlines.append("  ".join(f"{row[j]:<{w[j]}}" for j in range(5)) + "  " + row[5] + "  " + row[6])
     _box(title, tlines)
     print()
 
@@ -1845,6 +1905,27 @@ def print_describe_table(settings, stores, title="SETTING DESCRIPTIONS"):
 # Extra EFI scanner
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _merge_varstores(dst: Dict[int, VarStore], src: Dict[int, VarStore]) -> int:
+    """Add stores from src into dst without overwriting: ids from different
+    modules overlap, so a clashing store is re-keyed (and its id updated to
+    match).  Stores already present (same name + GUID) are skipped.
+    Returns the number of stores added."""
+    have = {(v.name, v.guid.upper()) for v in dst.values()}
+    added = 0
+    for key, vs in src.items():
+        ident = (vs.name, vs.guid.upper())
+        if ident in have:
+            continue
+        if key in dst:
+            key = 0x10000
+            while key in dst:
+                key += 1
+        dst[key] = VarStore(guid=vs.guid, var_store_id=key, attributes=vs.attributes,
+                            size=vs.size, name=vs.name)
+        have.add(ident); added += 1
+    return added
+
+
 def scan_extra_varstores(paths: List[str]) -> Dict[int, VarStore]:
     combined: Dict[int, VarStore] = {}
     for path in paths:
@@ -1857,7 +1938,7 @@ def scan_extra_varstores(paths: List[str]) -> Dict[int, VarStore]:
             continue
         for off, plen in form_pkgs:
             lines = parse_form_package(data, off, plen, {})
-            combined.update(parse_varstores("\n".join(lines)))
+            _merge_varstores(combined, parse_varstores("\n".join(lines)))
     return combined
 
 
@@ -1875,7 +1956,7 @@ def _load_ifr_and_stores(efi: Optional[str], extra_efi: List[str],
         stores = parse_varstores(ifr_text)
         if extra_efi:
             extra = scan_extra_varstores(extra_efi)
-            stores.update(extra)
+            _merge_varstores(stores, extra)
         else:
             efi_dir  = os.path.dirname(os.path.abspath(efi))
             efi_name = os.path.basename(efi)
@@ -1884,9 +1965,9 @@ def _load_ifr_and_stores(efi: Optional[str], extra_efi: List[str],
                         and os.path.isfile(os.path.join(efi_dir, f))]
             if siblings:
                 extra = scan_extra_varstores(siblings)
-                before = len(stores); stores.update(extra)
-                if DEBUG and len(stores) > before:
-                    gprint(f"[+] Merged {len(stores)-before} VarStore(s) from siblings.")
+                n_added = _merge_varstores(stores, extra)
+                if DEBUG and n_added:
+                    gprint(f"[+] Merged {n_added} VarStore(s) from siblings.")
     else:
         assert fw_bytes is not None
         fw_data = bytes(fw_bytes)
@@ -1944,7 +2025,7 @@ def _load_ifr_and_stores(efi: Optional[str], extra_efi: List[str],
         ifr_text = "\n".join(search_ifr_parts)
         stores = parse_varstores(combined_ifr)
         if extra_efi:
-            stores.update(scan_extra_varstores(extra_efi))
+            _merge_varstores(stores, scan_extra_varstores(extra_efi))
 
     oneof_options = parse_oneof_options(ifr_text, stores=stores)
     if DEBUG:
@@ -1975,6 +2056,1017 @@ def _load_firmware_nvram(firmware_path: str):
         lv = _count_live(bytes(fw_bytes), off, size)
         gprint(f"    0x{off:X}  size=0x{size:X}  live_vars={lv}")
     return fw_bytes, nvram_bytes, nvram_regions
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Interactive pseudo-UEFI GUI  (--gui)  —  "NVRAMap Graphical Overlay"
+#
+# A full-screen, framed, themed front-end over the parsed IFR.  It reuses the
+# exact VarStore resolution, value decoding and NVRAM-writing paths as the rest
+# of the tool, so what you see and save matches the table/modes precisely.
+#
+# Pure standard library: arrow keys via msvcrt on Windows, termios on POSIX.
+# On Windows it also switches the console to UTF-8 so box-drawing and pointer
+# glyphs render; if a terminal still can't show them, GLYPHS falls back to ASCII.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# -- console / glyph setup ---------------------------------------------------
+
+def _enable_utf8_console():
+    """Best-effort switch of a Windows console to UTF-8 output so the frame and
+    pointer glyphs render.  No-op elsewhere.  Returns True if the console is
+    believed to support Unicode box-drawing."""
+    if os.name != "nt":
+        enc = (getattr(sys.stdout, "encoding", "") or "").lower()
+        return "utf" in enc or "utf" in (sys.getdefaultencoding() or "").lower() or True
+    ok = False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetConsoleOutputCP(65001)      # CP_UTF8
+        k32.SetConsoleCP(65001)
+        ok = True
+    except Exception:
+        ok = False
+    try:
+        # Python 3.7+: make stdout emit UTF-8 regardless of locale.
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    return ok
+
+
+class _GlyphSet:
+    """Two glyph tables: Unicode for capable terminals, ASCII as a safe fallback.
+    Selected once at GUI start."""
+    # "Unicode" tier: ONLY characters that exist in the legacy OEM code pages
+    # (cp437 / cp850) as well as UTF-8, so they render in a classic CMD raster
+    # font instead of showing as a hollow box.  That means the box-drawing set
+    # plus ·, ░, █, ■ — and nothing else.  Pointers/markers that aren't in those
+    # code pages (▶ ◉ ○ • ★ ▲ ▼) are replaced with plain ASCII letters here.
+    UNICODE = dict(
+        tl="╔", tr="╗", bl="╚", br="╝", h="═", v="║",
+        ltl="┌", ltr="┐", lbl="└", lbr="┘", lh="─", lv="│",
+        tee_l="╠", tee_r="╣", tee_t="╦", tee_b="╩",
+        ltee_l="├", ltee_r="┤",
+        point=">", radio_on="(*)", radio_off="( )", check_on="[x]", check_off="[ ]",
+        arrow_u="^", arrow_d="v", bullet="*", star="*", sep="·",
+        shade="░", block="█",
+    )
+    ASCII = dict(
+        tl="+", tr="+", bl="+", br="+", h="=", v="|",
+        ltl="+", ltr="+", lbl="+", lbr="+", lh="-", lv="|",
+        tee_l="+", tee_r="+", tee_t="+", tee_b="+",
+        ltee_l="+", ltee_r="+",
+        point=">", radio_on="(*)", radio_off="( )", check_on="[x]", check_off="[ ]",
+        arrow_u="^", arrow_d="v", bullet="*", star="*", sep="-",
+        shade=".", block="#",
+    )
+
+
+GLYPHS = _GlyphSet.ASCII     # replaced at run() with the chosen set
+class _MenuItem:
+    """One row on a screen: a link to a sub-form, or an editable question."""
+    __slots__ = ("kind", "label", "target_form", "setting", "pos")
+    def __init__(self, kind, label, target_form=None, setting=None, pos=0):
+        self.kind        = kind          # "ref" | "question" | "text"
+        self.label       = label
+        self.target_form = target_form   # FormId for "ref"
+        self.setting     = setting        # HiiSetting for "question"
+        self.pos         = pos            # char offset in IFR (ordering)
+
+
+class _Form:
+    __slots__ = ("form_id", "title", "items")
+    def __init__(self, form_id, title):
+        self.form_id = form_id
+        self.title   = title
+        self.items   = []
+
+
+class _FormSet:
+    __slots__ = ("title", "guid", "forms", "root_id", "start")
+    def __init__(self, title, guid, start):
+        self.title   = title
+        self.guid    = guid
+        self.forms   = {}       # form_id -> _Form
+        self.root_id = None
+        self.start   = start
+
+
+# Matches a Ref row and captures its destination FormId (and optional target
+# FormSet GUID for cross-formset links).
+_RE_REF = re.compile(
+    r'Ref\s+Prompt:\s*"((?:[^"\\]|\\.)*)"'
+    r'(?:,\s*Help:\s*"(?:[^"\\]|\\.)*")?'
+    r'.*?FormId:\s*0x([0-9A-Fa-f]+)'
+    r'(?:.*?FormSetGuid:\s*([0-9A-Fa-f-]{36}))?',
+    re.IGNORECASE | re.DOTALL)
+
+_RE_SUBTITLE = re.compile(r'Subtitle\s+Prompt:\s*"((?:[^"\\]|\\.)*)"', re.IGNORECASE)
+
+
+class UefiModel:
+    """A browsable view of every menu in the dump, backed by the live settings."""
+
+    def __init__(self, ifr_text, stores, oneof_options, nvram_bytes):
+        self.ifr          = ifr_text
+        self.stores       = stores
+        self.options      = oneof_options
+        self.nvram        = nvram_bytes
+        self._nv_index    = None                      # built lazily on first read
+        self.formsets     = []                       # list[_FormSet]
+        self._form_index  = {}                       # (fs_idx, form_id) -> _Form
+        self._global_form = {}                       # form_id -> (fs_idx, _Form) first seen
+        self._settings_by_pos = {}                   # ifr pos -> HiiSetting
+        self._context     = _build_vsid_context(ifr_text)
+        self._build()
+
+    # -- construction --------------------------------------------------------
+    def _build(self):
+        # Index every question once, keyed by its start position, so the tree
+        # and the flat table share identical VarStore/value resolution.
+        for m in _RE_SETTING.finditer(self.ifr):
+            if m.group(1).lower() not in ("oneof", "checkbox", "numeric"):
+                continue
+            prompt = _clean_str(m.group(2))
+            if not prompt.strip():
+                continue
+            vs_id  = int(m.group(6), 16)
+            vs_off = int(m.group(7), 16)
+            resolved = _resolve_vsid_at(m.start(), vs_id, self._context, self.stores)
+            store_key = resolved.var_store_id if resolved else vs_id
+            s = HiiSetting(
+                widget_type=m.group(1), prompt=prompt, help_text=_clean_str(m.group(3) or ""),
+                question_flags=int(m.group(4), 16), question_id=int(m.group(5), 16),
+                var_store_id=store_key, var_offset=vs_off, flags=int(m.group(8), 16),
+                size=int(m.group(9)) if m.group(9) else 8,
+                min_val=int(m.group(10), 16) if m.group(10) else 0,
+                max_val=int(m.group(11), 16) if m.group(11) else 1,
+                step=int(m.group(12), 16) if m.group(12) else 0)
+            s.var_store = resolved
+            # Key by the start of the *line* the match sits on: the IFR dump
+            # indents each statement with tabs, so m.start() points past them,
+            # whereas the line-by-line walk below sees the line start.
+            line_start = self.ifr.rfind("\n", 0, m.start()) + 1
+            self._settings_by_pos[line_start] = s
+
+        # Walk the IFR line by line, tracking the current FormSet and Form.
+        fs_idx = -1
+        cur_fs = None
+        cur_form = None
+        pos = 0
+        for line in self.ifr.splitlines(keepends=True):
+            lstripped = line.lstrip("\t")
+            start = pos
+            pos += len(line)
+
+            if lstripped.startswith("FormSet "):
+                fm = _RE_FORMSET_FULL.match(lstripped)
+                guid  = fm.group(1) if fm else ""
+                title = fm.group(2) if fm else "(FormSet)"
+                cur_fs = _FormSet(title, guid, start)
+                self.formsets.append(cur_fs)
+                fs_idx += 1
+                cur_form = None
+                continue
+            if cur_fs is None:
+                continue
+
+            if lstripped.startswith("Form "):
+                fmatch = re.match(r'Form\s+FormId:\s*0x([0-9A-Fa-f]+),\s*Title:\s*"([^"\n]*)"', lstripped)
+                if not fmatch:
+                    continue
+                fid = int(fmatch.group(1), 16)
+                existing = cur_fs.forms.get(fid)
+                if existing is None:
+                    cur_form = _Form(fid, fmatch.group(2))
+                    cur_fs.forms[fid] = cur_form
+                    if cur_fs.root_id is None:
+                        cur_fs.root_id = fid
+                    self._global_form.setdefault(fid, (fs_idx, cur_form))
+                else:
+                    cur_form = existing
+                    if not existing.title and fmatch.group(2):
+                        existing.title = fmatch.group(2)
+                continue
+
+            if cur_form is None:
+                continue
+
+            if lstripped.startswith("Ref "):
+                rm = _RE_REF.match(lstripped)
+                if rm:
+                    label = _clean_str(rm.group(1)) or "(submenu)"
+                    cur_form.items.append(
+                        _MenuItem("ref", label, target_form=int(rm.group(2), 16), pos=start))
+                continue
+
+            if lstripped.startswith("Subtitle "):
+                sm = _RE_SUBTITLE.match(lstripped)
+                if sm and _clean_str(sm.group(1)).strip():
+                    cur_form.items.append(_MenuItem("text", _clean_str(sm.group(1)), pos=start))
+                continue
+
+            if start in self._settings_by_pos:
+                s = self._settings_by_pos[start]
+                cur_form.items.append(
+                    _MenuItem("question", s.prompt, setting=s, pos=start))
+
+        # Drop empty formsets (pure driver stubs with no forms at all).
+        self.formsets = [fs for fs in self.formsets if fs.forms]
+
+        # Build the ordered top-level menu.  The same FormSet often appears more
+        # than once in the IFR (one copy per module image, e.g. "Startup" twice,
+        # "AMD CBS" three times); they share a GUID and the same content, so we
+        # keep a single top-level entry per GUID — the copy with the most
+        # reachable questions (then the most sub-menus) — while every FormId
+        # stays reachable through resolve_ref for cross-links.
+        self.top_entries = []
+        best_for_guid = {}          # guid -> (score, order_idx, (i, root))
+        order_counter = 0
+        for i, fs in enumerate(self.formsets):
+            root = fs.forms.get(fs.root_id) or next(iter(fs.forms.values()))
+            nq = self._form_total_questions(i, root, set())
+            if nq == 0 and not any(it.kind == "ref" for it in root.items):
+                continue
+            nrefs = sum(1 for it in root.items if it.kind == "ref")
+            score = (nq, nrefs, len(fs.forms))
+            guid = fs.guid or f"__noguid_{i}"
+            prev = best_for_guid.get(guid)
+            if prev is None:
+                best_for_guid[guid] = (score, order_counter, (i, root))
+                order_counter += 1
+            elif score > prev[0]:
+                best_for_guid[guid] = (score, prev[1], (i, root))
+        for score, order_idx, entry in sorted(best_for_guid.values(), key=lambda t: t[1]):
+            self.top_entries.append(entry)
+
+        # Pre-read every setting's current value once so each screen shows live
+        # data without a lookup on navigation.  Same lookup the table path uses.
+        for s in self._settings_by_pos.values():
+            self.read_value(s)
+
+    # -- navigation helpers --------------------------------------------------
+    def resolve_ref(self, fs_idx, form_id):
+        """Return (fs_idx, _Form) for a Ref target, searching the owning
+        FormSet first, then any FormSet (cross-formset links)."""
+        fs = self.formsets[fs_idx]
+        if form_id in fs.forms:
+            return fs_idx, fs.forms[form_id]
+        if form_id in self._global_form:
+            return self._global_form[form_id]
+        return None
+
+    def _form_total_questions(self, fs_idx, form, seen):
+        key = (fs_idx, form.form_id)
+        if key in seen:
+            return 0
+        seen.add(key)
+        n = 0
+        for it in form.items:
+            if it.kind == "question":
+                n += 1
+            elif it.kind == "ref":
+                tgt = self.resolve_ref(fs_idx, it.target_form)
+                if tgt:
+                    n += self._form_total_questions(tgt[0], tgt[1], seen)
+        return n
+
+    def options_for(self, s):
+        return _resolve_opts(s.widget_type, self.options, s.var_store_id, s.var_offset, s.var_store)
+
+    def _build_nvram_index(self):
+        """Scan each NVRAM region once and map (guid_bytes, name) -> data offset.
+
+        find_nvram_value re-scans the whole region per call; with thousands of
+        settings that is far too slow for an interactive screen, so the GUI uses
+        this index instead.  Live (state 0x3F) copies win over deleted ones.
+        """
+        # Index the data offset of each (guid, name) variable, once per region,
+        # anchored on the store GUIDs we actually care about (≈dozens), using
+        # the SAME header probe as find_nvram_value so results are identical.
+        # For each (guid, name) we keep the last live copy and, failing that,
+        # the first deleted copy — exactly what find_nvram_value returns.
+        self._nv_index = []   # parallel to regions: dict[(guid_str, name)] = data_off
+        regions = self.nvram if isinstance(self.nvram, list) else [self.nvram]
+        guid_targets = {}
+        for vs in self.stores.values():
+            if vs.guid and vs.guid != "?":
+                guid_targets.setdefault(_guid_str_to_bytes(vs.guid), vs.guid.upper())
+        for region in regions:
+            data = bytes(region); n = len(data)
+            live = {}; deleted = {}
+            for target, guid_str_up in guid_targets.items():
+                search_pos = 0
+                while search_pos < n - 16:
+                    guid_pos = data.find(target, search_pos)
+                    if guid_pos < 0: break
+                    search_pos = guid_pos + 1
+                    hdr, name_start = _probe_var_header(data, guid_pos)
+                    if hdr is None: continue
+                    state = data[hdr + 2]
+                    pos = name_start; name_chars = []; terminated = False
+                    while pos + 1 < n:
+                        lo, hi = data[pos], data[pos + 1]; pos += 2
+                        if lo == 0 and hi == 0:
+                            terminated = True; break
+                        name_chars.append(chr(lo) if hi == 0 else "?")
+                    if not terminated: continue
+                    key = (guid_str_up, "".join(name_chars))
+                    if state == 0x3F:
+                        live[key] = pos                 # last live wins
+                    elif key not in deleted:
+                        deleted[key] = pos              # first deleted as fallback
+            merged = dict(deleted); merged.update(live)
+            self._nv_index.append(merged)
+
+    def read_value(self, s):
+        vs = s.var_store or self.stores.get(s.var_store_id)
+        if not (vs and vs.guid and vs.guid != "?"):
+            return s.current_value
+        if getattr(self, "_nv_index", None) is None:
+            self._build_nvram_index()
+        key = (vs.guid.upper(), vs.name)
+        size_bytes = max(1, s.size // 8)
+        fmt = {1: "B", 2: "<H", 4: "<I", 8: "<Q"}.get(size_bytes, "B")
+        regions = self.nvram if isinstance(self.nvram, list) else [self.nvram]
+        for region, idx in zip(regions, self._nv_index):
+            data_off = idx.get(key)
+            if data_off is None:
+                continue
+            o = data_off + s.var_offset
+            if o + size_bytes > len(region):
+                continue
+            try:
+                s.current_value = struct.unpack(fmt, bytes(region[o:o + size_bytes]))[0]
+                return s.current_value
+            except struct.error:
+                continue
+        return s.current_value
+
+
+_RE_FORMSET_FULL = re.compile(r'FormSet\s+Guid:\s*([0-9A-Fa-f-]{36}),\s*Title:\s*"([^"\n]*)"', re.IGNORECASE)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Terminal control — raw single-key input + ANSI screen drawing.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _Key:
+    UP="UP"; DOWN="DOWN"; LEFT="LEFT"; RIGHT="RIGHT"; ENTER="ENTER"
+    ESC="ESC"; F10="F10"; PGUP="PGUP"; PGDN="PGDN"; HOME="HOME"; END="END"
+    BACKSPACE="BACKSPACE"; CHAR="CHAR"
+
+
+def _read_key_windows():
+    import msvcrt
+    ch = msvcrt.getwch()
+    if ch in ("\x00", "\xe0"):                 # extended key: a second code follows
+        code = msvcrt.getwch()
+        return {"H": _Key.UP, "P": _Key.DOWN, "K": _Key.LEFT, "M": _Key.RIGHT,
+                "I": _Key.PGUP, "Q": _Key.PGDN, "G": _Key.HOME, "O": _Key.END,
+                "D": _Key.F10}.get(code, None), ch
+    if ch in ("\r", "\n"):     return _Key.ENTER, ch
+    if ch == "\x1b":           return _Key.ESC, ch
+    if ch in ("\x08", "\x7f"): return _Key.BACKSPACE, ch
+    return _Key.CHAR, ch
+
+
+def _read_key_posix():
+    import sys, termios, tty, select
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            # could be a lone ESC or the start of a CSI sequence
+            if not select.select([sys.stdin], [], [], 0.02)[0]:
+                return _Key.ESC, ch
+            seq = sys.stdin.read(1)
+            if seq == "[":
+                c = sys.stdin.read(1)
+                if c == "A": return _Key.UP, ch
+                if c == "B": return _Key.DOWN, ch
+                if c == "C": return _Key.RIGHT, ch
+                if c == "D": return _Key.LEFT, ch
+                if c == "H": return _Key.HOME, ch
+                if c == "F": return _Key.END, ch
+                if c in ("5", "6"):
+                    sys.stdin.read(1)           # trailing '~'
+                    return (_Key.PGUP if c == "5" else _Key.PGDN), ch
+                if c == "2":                    # F-keys etc: swallow to final '~'
+                    rest = ""
+                    while rest[-1:] != "~":
+                        rest += sys.stdin.read(1)
+                    if rest.startswith("1~"):    # ESC [ 2 1 ~  == F10
+                        return _Key.F10, ch
+                    return None, ch
+                return None, ch
+            if seq == "O":
+                c = sys.stdin.read(1)
+                return {"A": _Key.UP, "B": _Key.DOWN, "C": _Key.RIGHT, "D": _Key.LEFT}.get(c), ch
+            return None, ch
+        if ch in ("\r", "\n"): return _Key.ENTER, ch
+        if ch in ("\x08", "\x7f"): return _Key.BACKSPACE, ch
+        if ch == "\x03": raise KeyboardInterrupt
+        return _Key.CHAR, ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+if os.name == "nt":
+    _read_key = _read_key_windows
+else:
+    _read_key = _read_key_posix
+
+
+# ANSI helpers (os.system("") at import time already enabled VT on Windows 10+).
+_CLEAR   = "\x1b[2J\x1b[H"
+_HIDECUR = "\x1b[?25l"
+_SHOWCUR = "\x1b[?25h"
+def _goto(r, c): return f"\x1b[{r};{c}H"
+_INV   = "\x1b[7m"
+_DIM   = "\x1b[2m"
+_BOLD  = "\x1b[1m"
+_RST   = "\x1b[0m"
+_CYAN  = "\x1b[96m"
+_GREEN = "\x1b[92m"
+_YELL  = "\x1b[93m"
+_GREY  = "\x1b[90m"
+
+
+def _vis_len(s):
+    return len(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The interactive application.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Extended palette for the overlay — themed to match the tool's existing colours
+# (cyan headers, green OK, yellow warning, grey chrome, white status, red error),
+# plus a few background fills for the header bar and selection highlight.
+_WHITE   = "\x1b[97m"
+_RED     = "\x1b[91m"
+_BLUE    = "\x1b[94m"
+_BG_CYAN = "\x1b[46m"
+_BG_BLUE = "\x1b[44m"
+_BG_SEL  = "\x1b[44m"          # selection background (blue bar, like real Setup)
+_FG_ONSEL= "\x1b[97m"         # text on selection
+_BG_HDR  = "\x1b[46m"         # header bar background (cyan)
+_FG_HDR  = "\x1b[30m"         # header text (black on cyan)
+
+
+def _pad(text, width):
+    """Pad/truncate a (possibly coloured) string to an exact visible width."""
+    vis = _vis_len(text)
+    if vis <= width:
+        return text + " " * (width - vis)
+    # need to truncate while respecting escape codes
+    out = []; shown = 0; i = 0
+    while i < len(text) and shown < width:
+        if text[i] == "\x1b":
+            j = text.find("m", i)
+            if j < 0: break
+            out.append(text[i:j+1]); i = j + 1; continue
+        out.append(text[i]); shown += 1; i += 1
+    return "".join(out)
+
+
+class UefiGui:
+    # Reuse the tool's own banner (top-of-file BANNER) so the overlay's logo
+    # matches the CLI's.  It is plain ASCII (_ | \ / < -), so it renders in any
+    # console font.  The logo rows are the figlet lines; the "Created By" line
+    # is dropped here and shown via the subtitle instead.
+    _BANNER_LINES = [ln for ln in BANNER.strip("\n").split("\n")
+                     if ln.strip() and not ln.strip().lower().startswith("created by")]
+    ART       = _BANNER_LINES
+    ART_ASCII = _BANNER_LINES
+
+    def __init__(self, model, apply_change, on_save):
+        self.m        = model
+        self._apply   = apply_change
+        self._on_save = on_save
+        self.changes  = {}            # id(setting) -> (setting, old, new)
+        self.stack    = []            # [(fs_idx, form, cursor, scroll)]
+        self.status   = ""
+        self.status_kind = "info"     # info | ok | warn | err
+        self.width    = 100
+        self.height   = 30
+        self.saved_path = None
+
+    # -- geometry ------------------------------------------------------------
+    def _size(self):
+        try:
+            sz = os.get_terminal_size()
+            self.width  = max(72, min(sz.columns, 220))
+            self.height = max(22, min(sz.lines, 70))
+        except OSError:
+            self.width, self.height = 100, 30
+
+    # -- frame drawing helpers ----------------------------------------------
+    def _emit(self, buf, row, col, text):
+        buf.append(_goto(row, col) + text)
+
+    def _hbar(self, left, mid, right, width):
+        g = GLYPHS
+        return left + g["h"] * (width - 2) + right
+
+    def _frame_row(self, inner, width):
+        g = GLYPHS
+        return f"{_CYAN}{g['v']}{_RST}{_pad(inner, width-2)}{_CYAN}{g['v']}{_RST}"
+
+    # -- header --------------------------------------------------------------
+    def _header_height(self):
+        # border + art lines + title + subtitle + separator
+        art = self.ART if getattr(self, "unicode", True) else self.ART_ASCII
+        return 1 + len(art) + 1 + 1 + 1
+
+    def _list_capacity(self):
+        # rows consumed before the list: header + (title, crumb, sep, colhdr, colrule)
+        self._size()
+        before = self._header_height() + 5
+        footer_h = 4
+        return max(3, self.height - before - footer_h)
+
+    def _centered(self, text, width):
+        """Return text centered in width visible columns (no trailing cut)."""
+        vis = _vis_len(text)
+        if vis >= width:
+            return _pad(text, width)
+        left = (width - vis) // 2
+        return " " * left + text + " " * (width - vis - left)
+
+    def _draw_header(self, buf, w):
+        g = GLYPHS
+        raw_art = self.ART if self.unicode else self.ART_ASCII
+        inner = w - 2
+        # Center the logo as ONE rigid block: every row keeps its own internal
+        # spacing (never rstrip/recenter per line, which skews the art), all rows
+        # are padded to the widest row, and a single shared left offset is applied.
+        art_w = max(len(ln) for ln in raw_art)
+        block = [ln.ljust(art_w) for ln in raw_art]
+        pad = max(0, (inner - art_w) // 2)
+        title = "Graphical Overlay"
+        sub   = f"Created By : PN-TESTER  {g['sep']}  {len(self.m.top_entries)} menus  {g['sep']}  read / write NVRAM"
+        row = 1
+        self._emit(buf, row, 1, f"{_CYAN}{g['tl']}{g['h']*inner}{g['tr']}{_RST}"); row += 1
+        for line in block:
+            body = " " * pad + line
+            body = body + " " * max(0, inner - len(body))
+            self._emit(buf, row, 1, f"{_CYAN}{g['v']}{_RST}{_BOLD}{_CYAN}{_pad(body, inner)}{_RST}{_CYAN}{g['v']}{_RST}"); row += 1
+        self._emit(buf, row, 1, f"{_CYAN}{g['v']}{_RST}{_BOLD}{_WHITE}{self._centered(title, inner)}{_RST}{_CYAN}{g['v']}{_RST}"); row += 1
+        self._emit(buf, row, 1, f"{_CYAN}{g['v']}{_RST}{_GREY}{self._centered(sub, inner)}{_RST}{_CYAN}{g['v']}{_RST}"); row += 1
+        self._emit(buf, row, 1, f"{_CYAN}{g['tee_l']}{g['h']*inner}{g['tee_r']}{_RST}"); row += 1
+        return row
+
+    # -- value cell ----------------------------------------------------------
+    def _value_text(self, s, selected=False):
+        opts = self.m.options_for(s)
+        val = s.current_value
+        decoded = decode_value(val, opts, s.widget_type)
+        if val is None:
+            return (f"{_GREY}<not set>{_RST}", "<not set>")
+        shown = decoded if decoded != "unknown" else _fmt_value(val, s.size)
+        changed = id(s) in self.changes
+        return shown, shown if not changed else shown + " *"
+
+    # -- main menu screen ----------------------------------------------------
+    def _draw_screen(self, fs_idx, form, cursor, scroll, rows):
+        self._size()
+        g = GLYPHS
+        w = self.width
+        buf = [_CLEAR]
+        top = self._draw_header(buf, w)
+
+        inner = w - 2
+        # location bar: menu title + breadcrumb (skip the redundant root crumb)
+        trail = [self.m.formsets[i].title for i, _, _, _ in self.stack]
+        crumb_parts = trail + [form.title]
+        crumb = f" {g['point']} ".join(crumb_parts)
+        if _vis_len(crumb) > inner - 2:
+            crumb = ".." + crumb[-(inner - 4):]
+        self._emit(buf, top, 1, f"{_CYAN}{g['v']}{_RST} {_YELL}{g['bullet']}{_RST} {_BOLD}{_WHITE}{_pad(form.title, inner-3)}{_RST}{_CYAN}{g['v']}{_RST}"); top += 1
+        self._emit(buf, top, 1, f"{_CYAN}{g['v']}{_RST} {_GREY}{_pad(crumb, inner-1)}{_RST}{_CYAN}{g['v']}{_RST}"); top += 1
+        self._emit(buf, top, 1, f"{_CYAN}{g['tee_l']}{g['h']*inner}{g['tee_r']}{_RST}"); top += 1
+
+        # column header — reserve a 2-col gutter on the right for the scrollbar
+        bar_col = w                      # scrollbar lives just inside the right border
+        val_w = 24
+        label_w = max(24, inner - val_w - 6)
+        self._emit(buf, top, 1, f"{_CYAN}{g['v']}{_RST} {_GREY}{_BOLD}{'SETTING':<{label_w}}  {'VALUE':<{val_w}}{_RST}{_pad('', inner-label_w-val_w-3)}{_CYAN}{g['v']}{_RST}"); top += 1
+        self._emit(buf, top, 1, f"{_CYAN}{g['v']}{_RST}{_GREY} {g['lh']*(inner-2)} {_RST}{_CYAN}{g['v']}{_RST}"); top += 1
+
+        list_top = top
+        avail = self._list_capacity()    # identical to the input loop's clamp
+
+        def put_row(r, inner_text):
+            self._emit(buf, r, 1, f"{_CYAN}{g['v']}{_RST}{_pad(inner_text, inner)}{_CYAN}{g['v']}{_RST}")
+
+        for vi in range(avail):
+            i = scroll + vi
+            r = list_top + vi
+            if i >= len(rows):
+                put_row(r, ""); continue
+            it, selectable = rows[i]
+            sel = (i == cursor)
+            if it.kind == "text":
+                put_row(r, f"   {_DIM}{_GREY}{g['sep']} {it.label}{_RST}"); continue
+            label = it.label.strip() or "(unnamed)"
+            if len(label) > label_w: label = label[:label_w-2] + ".."
+            if it.kind == "ref":
+                if sel:
+                    content = f" {g['point']} {label:<{label_w}}  {('submenu ' + g['point']):<{val_w}}"
+                    put_row(r, f"{_BG_SEL}{_FG_ONSEL}{_pad(content, inner)}{_RST}")
+                else:
+                    content = f" {_CYAN}{g['point']}{_RST} {_WHITE}{label:<{label_w}}{_RST}  {_CYAN}{('submenu ' + g['point']):<{val_w}}{_RST}"
+                    put_row(r, content)
+            else:
+                s = it.setting
+                shown, _ = self._value_text(s, sel)
+                changed = id(s) in self.changes
+                if sel:
+                    vstr = shown + (f"  {g['star']}" if changed else "")
+                    content = f"   {label:<{label_w}}  {vstr:<{val_w}}"
+                    put_row(r, f"{_BG_SEL}{_FG_ONSEL}{_pad(content, inner)}{_RST}")
+                else:
+                    if s.current_value is None:
+                        val_col = f"{_GREY}{shown}{_RST}"
+                    elif changed:
+                        val_col = f"{_YELL}{shown} {g['star']}{_RST}"
+                    else:
+                        val_col = f"{_GREEN}{shown}{_RST}"
+                    put_row(r, f"   {_WHITE}{label:<{label_w}}{_RST}  {_pad(val_col, val_w)}")
+
+        # scrollbar: draw over the right-hand gutter column (inside the border)
+        if len(rows) > avail:
+            track = avail
+            thumb = max(1, int(track * avail / len(rows)))
+            denom = max(1, len(rows) - avail)
+            start = int((track - thumb) * scroll / denom)
+            for vi in range(track):
+                rr = list_top + vi
+                on = start <= vi < start + thumb
+                self._emit(buf, rr, bar_col - 1, f"{_CYAN}{g['block'] if on else g['shade']}{_RST}")
+
+        # footer separator + help + status
+        def put_row(r, inner_text):
+            self._emit(buf, r, 1, f"{_CYAN}{g['v']}{_RST}{_pad(inner_text, inner)}{_CYAN}{g['v']}{_RST}")
+        footer_h = 4
+        fr = self.height - footer_h + 1
+        self._emit(buf, fr, 1, f"{_CYAN}{g['tee_l']}{g['h']*inner}{g['tee_r']}{_RST}"); fr += 1
+        nchg = len(self.changes)
+        chg = f"{_YELL}{g['star']} {nchg} unsaved{_RST}" if nchg else f"{_GREY}no changes{_RST}"
+        pos_txt = f"{_GREY}{(cursor+1) if rows else 0}/{len(rows)}{_RST}"
+        keys = (f"{_WHITE}{g['arrow_u']}{g['arrow_d']}{_RST} move   "
+                f"{_WHITE}{g['point']}/{_RST}Enter open/edit   "
+                f"{_WHITE}Esc{_RST} back   "
+                f"{_GREEN}F10{_RST} save   {_RED}Q{_RST} quit")
+        put_row(fr, f" {keys}    {chg}    {pos_txt}"); fr += 1
+        if self.status:
+            col = {"ok": _GREEN, "warn": _YELL, "err": _RED, "info": _CYAN}.get(self.status_kind, _CYAN)
+            put_row(fr, f" {col}{g['bullet']} {self.status}{_RST}")
+        else:
+            put_row(fr, "")
+        fr += 1
+        self._emit(buf, fr, 1, f"{_CYAN}{g['bl']}{g['h']*inner}{g['br']}{_RST}")
+        sys.stdout.write("".join(buf)); sys.stdout.flush()
+
+    # -- centered modal box --------------------------------------------------
+    def _modal(self, lines, box_w=None):
+        """Draw a centered bordered box over the current screen. lines is a list
+        of already-coloured strings (visible width <= inner)."""
+        self._size()
+        g = GLYPHS
+        w = self.width; h = self.height
+        inner = box_w or min(w - 8, max(40, max(_vis_len(l) for l in lines) + 4))
+        bw = inner + 2
+        bh = len(lines) + 2
+        x = (w - bw) // 2 + 1
+        y = (h - bh) // 2 + 1
+        buf = []
+        buf.append(_goto(y, x) + f"{_CYAN}{g['tl']}{g['h']*(bw-2)}{g['tr']}{_RST}")
+        for i, ln in enumerate(lines):
+            buf.append(_goto(y+1+i, x) + f"{_CYAN}{g['v']}{_RST} {_pad(ln, inner-2)} {_CYAN}{g['v']}{_RST}")
+        buf.append(_goto(y+bh-1, x) + f"{_CYAN}{g['bl']}{g['h']*(bw-2)}{g['br']}{_RST}")
+        sys.stdout.write("".join(buf)); sys.stdout.flush()
+
+    # -- edit dispatch -------------------------------------------------------
+    def _edit(self, s):
+        opts = self.m.options_for(s)
+        if opts:
+            self._edit_choice(s, opts)
+        else:
+            self._edit_numeric(s)
+
+    def _edit_choice(self, s, opts):
+        g = GLYPHS
+        items = sorted(opts.items())
+        cur = s.current_value
+        sel = next((i for i, (v, _) in enumerate(items) if v == cur), 0)
+        while True:
+            self._size()
+            lines = []
+            lines.append(f"{_BOLD}{_WHITE}{s.prompt}{_RST}")
+            lines.append("")
+            for ln in textwrap.wrap(s.help_text, width=min(self.width-16, 70))[:4]:
+                lines.append(f"{_GREY}{ln}{_RST}")
+            if s.help_text: lines.append("")
+            lines.append(f"{_GREY}Current:{_RST} {_fmt_value(cur, s.size)}")
+            lines.append(f"{_CYAN}{g['lh']*min(self.width-16,60)}{_RST}")
+            for i, (v, label) in enumerate(items):
+                is_cur = (v == cur)
+                radio = g["radio_on"] if is_cur else g["radio_off"]
+                row = f"{radio}  {label}   {_GREY}({_fmt_value(v, s.size)}){_RST}"
+                if i == sel:
+                    row = f"{_BG_SEL}{_FG_ONSEL} {radio}  {label}   ({_fmt_value(v, s.size)}) {_RST}"
+                else:
+                    row = f" {_GREEN if is_cur else _WHITE}{radio}{_RST}  {label}   {_GREY}({_fmt_value(v, s.size)}){_RST}"
+                lines.append(row)
+            lines.append(f"{_CYAN}{g['lh']*min(self.width-16,60)}{_RST}")
+            lines.append(f"{_WHITE}{g['arrow_u']}{g['arrow_d']}{_RST} choose    {_GREEN}Enter{_RST} apply    {_RED}Esc{_RST} cancel")
+            # redraw base screen faintly then modal
+            sys.stdout.write(_CLEAR); sys.stdout.flush()
+            self._modal(lines)
+            k, _ = _read_key()
+            if k == _Key.UP: sel = (sel - 1) % len(items)
+            elif k == _Key.DOWN: sel = (sel + 1) % len(items)
+            elif k in (_Key.LEFT, _Key.ESC): return
+            elif k == _Key.ENTER:
+                self._commit(s, items[sel][0]); return
+
+    def _edit_numeric(self, s):
+        g = GLYPHS
+        entry = ""
+        while True:
+            self._size()
+            lines = []
+            lines.append(f"{_BOLD}{_WHITE}{s.prompt}{_RST}")
+            lines.append("")
+            for ln in textwrap.wrap(s.help_text, width=min(self.width-16, 70))[:4]:
+                lines.append(f"{_GREY}{ln}{_RST}")
+            if s.help_text: lines.append("")
+            lines.append(f"{_GREY}Current:{_RST} {_fmt_value(s.current_value, s.size)}")
+            lines.append(f"{_GREY}Range  :{_RST} 0x{s.min_val:X} {g['sep']} 0x{s.max_val:X}   ({s.min_val} {g['sep']} {s.max_val})")
+            lines.append("")
+            lines.append(f"{_GREEN}{g['point']}{_RST} {_WHITE}{entry}{_RST}{_CYAN}_{_RST}")
+            lines.append("")
+            lines.append(f"{_WHITE}type value{_RST} (dec or 0x..)   {_GREEN}Enter{_RST} apply   {_RED}Esc{_RST} cancel   {_GREY}Bksp{_RST}")
+            sys.stdout.write(_CLEAR); sys.stdout.flush()
+            self._modal(lines)
+            k, ch = _read_key()
+            if k in (_Key.ESC, _Key.LEFT): return
+            if k == _Key.BACKSPACE: entry = entry[:-1]; continue
+            if k == _Key.ENTER:
+                if not entry.strip(): return
+                try:
+                    nv = int(entry, 16) if entry.lower().startswith("0x") else int(entry)
+                except ValueError:
+                    self._set_status("Not a valid number", "err"); return
+                if s.min_val != s.max_val and not (s.min_val <= nv <= s.max_val):
+                    self._set_status(f"Outside range 0x{s.min_val:X}-0x{s.max_val:X}; applied anyway", "warn")
+                self._commit(s, nv); return
+            if k == _Key.CHAR and (ch.isdigit() or ch.lower() in "abcdefx"):
+                entry += ch
+
+    def _set_status(self, msg, kind="info"):
+        self.status = msg; self.status_kind = kind
+
+    def _commit(self, s, new_val):
+        old = s.current_value
+        if self._apply(s, new_val):
+            if id(s) in self.changes:
+                orig = self.changes[id(s)][1]
+                if orig == new_val: del self.changes[id(s)]
+                else: self.changes[id(s)] = (s, orig, new_val)
+            else:
+                self.changes[id(s)] = (s, old, new_val)
+            self._set_status(f"Set '{s.prompt}' = {_fmt_value(new_val, s.size)}", "ok")
+        else:
+            self._set_status(f"'{s.prompt}': variable not in NVRAM (not written)", "warn")
+
+    # -- quit / save ---------------------------------------------------------
+    def _confirm_quit(self):
+        """Exit prompt shown when leaving the top menu (back/Esc/Q), like a real
+        UEFI "Exit" screen.  Always asks — never exits silently — and Cancel
+        returns to the GUI.  With pending edits it offers Save / Discard; with
+        none it is a simple Exit / Cancel."""
+        g = GLYPHS
+        if self.changes:
+            lines = [f"{_BOLD}{_YELL}Exit Setup{_RST}", "",
+                     f"You have {_YELL}{len(self.changes)}{_RST} unsaved change(s):", ""]
+            for s, old, new in list(self.changes.values())[:10]:
+                lines.append(f"{_WHITE}{s.prompt[:40]:40}{_RST} {_GREY}{_fmt_value(old,s.size)}{_RST} {g['point']} {_GREEN}{_fmt_value(new,s.size)}{_RST}")
+            if len(self.changes) > 10:
+                lines.append(f"{_GREY}  .. and {len(self.changes)-10} more{_RST}")
+            lines.append("")
+            lines.append(f"{_GREEN}[S]{_RST} save & exit    {_RED}[D]{_RST} discard & exit    {_CYAN}[C]{_RST} cancel (stay)")
+            valid_discard = True
+        else:
+            lines = [f"{_BOLD}{_WHITE}Exit Setup{_RST}", "",
+                     "No changes have been made.", "",
+                     f"{_RED}[Y]{_RST} exit    {_CYAN}[N]{_RST} cancel (stay)"]
+            valid_discard = False
+        while True:
+            sys.stdout.write(_CLEAR); sys.stdout.flush()
+            self._modal(lines)
+            k, ch = _read_key()
+            ch = (ch or "").lower()
+            if valid_discard:
+                if ch == "s": self._save(); return True
+                if ch == "d": return True
+                if ch == "c" or k == _Key.ESC: return False
+            else:
+                if ch == "y": return True
+                if ch in ("n", "c") or k == _Key.ESC: return False
+
+    def _save(self):
+        self.saved_path = self._on_save()
+        self._set_status(f"Saved {self.saved_path}", "ok")
+
+    # -- run -----------------------------------------------------------------
+    def run(self, glyph_mode="auto"):
+        """glyph_mode: 'auto' (detect), 'blocks' (box-drawing tier) or
+        'ascii' (plain ASCII only)."""
+        global GLYPHS
+        detected = _enable_utf8_console()
+        if glyph_mode == "ascii":
+            self.unicode = False
+        elif glyph_mode == "blocks":
+            self.unicode = True
+        else:
+            self.unicode = detected
+        GLYPHS = _GlyphSet.UNICODE if self.unicode else _GlyphSet.ASCII
+
+        top = _Form(-1, "Main Menu")
+        for fs_idx, root in self.m.top_entries:
+            top.items.append(_MenuItem("ref", self.m.formsets[fs_idx].title,
+                                       target_form=root.form_id, pos=fs_idx))
+        top_targets = {id(it): (fs_idx, self.m.formsets[fs_idx].forms[root.form_id])
+                       for (fs_idx, root), it in zip(self.m.top_entries, top.items)}
+
+        sys.stdout.write(_HIDECUR)
+        try:
+            self._loop(top, top_targets)
+        finally:
+            sys.stdout.write(_SHOWCUR + _RST + _CLEAR)
+            sys.stdout.flush()
+            if self.saved_path:
+                print(f"{C_OK}  Saved → {self.saved_path}{C_RST}\n")
+
+    def _rows_for(self, fs_idx, form):
+        return [(it, it.kind in ("ref", "question")) for it in form.items]
+
+    def _first_selectable(self, rows, start=0, step=1):
+        i = start
+        while 0 <= i < len(rows):
+            if rows[i][1]: return i
+            i += step
+        # wrap search
+        for i in range(len(rows)):
+            if rows[i][1]: return i
+        return 0
+
+    def _loop(self, top_form, top_targets):
+        fs_idx = -1
+        form = top_form
+        rows = self._rows_for(fs_idx, form)
+        cursor = self._first_selectable(rows)
+        scroll = 0
+        while True:
+            self._size()
+            avail = self._list_capacity()
+            if rows:
+                if not rows[min(cursor,len(rows)-1)][1]:
+                    cursor = self._first_selectable(rows, cursor)
+                if cursor < scroll: scroll = cursor
+                if cursor >= scroll + avail: scroll = cursor - avail + 1
+                scroll = max(0, min(scroll, max(0, len(rows) - avail)))
+            self._draw_screen(fs_idx, form, cursor, scroll, rows)
+            k, ch = _read_key()
+            self.status = ""
+            if k == _Key.UP:
+                ni = cursor - 1
+                while ni >= 0 and not rows[ni][1]: ni -= 1
+                if ni >= 0: cursor = ni
+            elif k == _Key.DOWN:
+                ni = cursor + 1
+                while ni < len(rows) and not rows[ni][1]: ni += 1
+                if ni < len(rows): cursor = ni
+            elif k == _Key.PGUP:
+                cursor = self._first_selectable(rows, max(0, cursor - avail), -1)
+            elif k == _Key.PGDN:
+                cursor = self._first_selectable(rows, min(len(rows)-1, cursor + avail), 1)
+            elif k == _Key.HOME:
+                cursor = self._first_selectable(rows, 0, 1)
+            elif k == _Key.END:
+                cursor = self._first_selectable(rows, len(rows)-1, -1)
+            elif k in (_Key.RIGHT, _Key.ENTER):
+                if not rows: continue
+                it = rows[cursor][0]
+                if it.kind == "ref":
+                    tgt = top_targets.get(id(it)) if form is top_form \
+                          else self.m.resolve_ref(fs_idx, it.target_form)
+                    if tgt:
+                        self.stack.append((fs_idx, form, cursor, scroll))
+                        fs_idx, form = tgt
+                        rows = self._rows_for(fs_idx, form)
+                        cursor = self._first_selectable(rows); scroll = 0
+                    else:
+                        self._set_status("Submenu not present in this image", "warn")
+                elif it.kind == "question":
+                    self._edit(it.setting)
+                    rows = self._rows_for(fs_idx, form)
+            elif k in (_Key.LEFT, _Key.ESC):
+                if self.stack:
+                    fs_idx, form, cursor, scroll = self.stack.pop()
+                    rows = self._rows_for(fs_idx, form)
+                else:
+                    if self._confirm_quit(): return
+            elif k == _Key.F10:
+                self._save()
+            elif ch and ch.lower() == "q":
+                if self._confirm_quit(): return
+
+
+def run_gui(ifr_text, stores, oneof_options, nvram_bytes, apply_change, on_save,
+            glyph_mode="auto"):
+    model = UefiModel(ifr_text, stores, oneof_options, nvram_bytes)
+    if not model.top_entries:
+        print(f"{C_WARN}[!] No navigable menus were found in this image.{C_RST}")
+        return
+    gui = UefiGui(model, apply_change, on_save)
+    gui.run(glyph_mode=glyph_mode)
+
+
+def write_setting_into(regions, s: "HiiSetting", stores: Dict[int, "VarStore"],
+                       new_val: int) -> bool:
+    """Write new_val into the NVRAM buffer(s) for one setting.
+
+    Prefers the live (state 0x3F) copy of the variable; falls back to a deleted
+    copy if that is all that exists.  regions may be one bytearray or a list of
+    them.  This is the single NVRAM-writing path shared by --set, --modify and
+    the GUI, so all three behave identically.
+    """
+    vs = stores.get(s.var_store_id)
+    if not vs or not vs.guid or vs.guid == "?":
+        return False
+    target = _guid_str_to_bytes(vs.guid)
+    size_bytes = max(1, s.size // 8)
+    region_list = regions if isinstance(regions, list) else [regions]
+    for region in region_list:
+        n = len(region); live_off = deleted_off = None; search_pos = 0
+        while search_pos < n - 16:
+            guid_pos = bytes(region).find(target, search_pos)
+            if guid_pos < 0: break
+            search_pos = guid_pos + 1
+            hdr, name_start = _probe_var_header(bytes(region), guid_pos)
+            if hdr is None: continue
+            state = region[hdr + 2]
+            pos = name_start; name_chars = []
+            while pos + 1 < n:
+                lo, hi = region[pos], region[pos + 1]; pos += 2
+                if lo == 0 and hi == 0: break
+                name_chars.append(chr(lo) if hi == 0 else "?")
+            if "".join(name_chars) != vs.name: continue
+            write_off = pos + s.var_offset
+            if write_off + size_bytes > n: continue
+            if state == 0x3F: live_off = write_off
+            elif deleted_off is None: deleted_off = write_off
+        target_off = live_off if live_off is not None else deleted_off
+        if target_off is not None:
+            fmt_s = {1: "B", 2: "<H", 4: "<I", 8: "<Q"}.get(size_bytes, "B")
+            try:
+                region[target_off:target_off + size_bytes] = struct.pack(fmt_s, new_val)
+            except struct.error:
+                return False
+            s.current_value = new_val
+            return True
+    return False
+
+
+def save_patched_image(src_path: str, is_firmware: bool, fw_bytes,
+                       nvram_regions, patched) -> str:
+    """Reassemble the patched NVRAM back into the source container and write
+    <stem>_patched<suffix> next to it.  Returns the output path as a string."""
+    src_p = Path(src_path)
+    out_path = src_p.parent / (src_p.stem + "_patched" + src_p.suffix)
+    if is_firmware:
+        buf = bytearray(fw_bytes)
+        for (off, size), region in zip(nvram_regions, patched):
+            buf[off:off + size] = region
+        out_path.write_bytes(bytes(buf))
+    else:
+        if isinstance(nvram_regions, list):
+            buf = bytearray(Path(src_path).read_bytes())
+            for (off, size), region in zip(nvram_regions, patched):
+                buf[off:off + size] = region
+            out_path.write_bytes(bytes(buf))
+        else:
+            out_path.write_bytes(bytes(patched))
+    return str(out_path)
 
 
 def main() -> None:
@@ -2019,11 +3111,19 @@ EXAMPLE USAGE:
                     help="Comma-separated search terms  e.g. VT-d,IOMMU,DMA")
     m1.add_argument("-all", action="store_true",
                     help="Dump every setting (no filter)")
+    m1.add_argument("--search-help", action="store_true",
+                    help="Also match terms against help text, not just setting names")
     m2 = ap.add_argument_group("mode 2 options")
     m2.add_argument("-guid", default=None, metavar="GUID", help="GUID of target VarStore")
     m2.add_argument("-key",  default=None, metavar="NAME", help="Name of target NVRAM Key")
     opt = ap.add_argument_group("options")
     opt.add_argument("--modify",    action="store_true", help="Launch interactive editor")
+    opt.add_argument("--gui",       action="store_true",
+                    help="Launch the navigable pseudo-UEFI GUI (full menu tree; "
+                         "arrow keys to navigate, F10 to save a patched image)")
+    opt.add_argument("--ascii",     action="store_true",
+                    help="GUI: use plain ASCII only (no box-drawing/block glyphs) "
+                         "for consoles whose font shows them as hollow boxes")
     opt.add_argument("--set", nargs=2, metavar=("INDEX", "VALUE"))
     opt.add_argument("--extra-efi", nargs="+", default=[], metavar="FILE")
     opt.add_argument("--dump-ifr",  default=None, metavar="FILE",help="Save extracted IFR data to file")
@@ -2049,8 +3149,11 @@ EXAMPLE USAGE:
         ap.error("one of -nvram or -firmware is required")
     if args.nvram and args.firmware:
         ap.error("-nvram and -firmware are mutually exclusive")
-    if args.mode == "1" and not args.terms and not args.all and not args.list_hii and not args.debug_fw:
-        ap.error("Mode 1 requires -terms, -all, --list-hii, or --debug-fw")
+    if args.mode == "1" and not args.terms and not args.all and not args.list_hii \
+            and not args.debug_fw and not args.gui:
+        ap.error("Mode 1 requires -terms, -all, --list-hii, --debug-fw, or --gui")
+    if args.gui and not args.firmware and not args.nvram:
+        ap.error("--gui requires -firmware (or -nvram with -efi)")
     if args.mode == "2" and (not args.guid or not args.key) and not args.list_hii and not args.debug_fw:
         ap.error("Mode 2 requires both -guid and -key")
 
@@ -2115,6 +3218,26 @@ EXAMPLE USAGE:
     # ── grey phase ends here — "Performing analysis" is the transition line ──
     gprint(f"[+] Performing analysis...\n")
 
+    # ── GUI mode: build the full menu tree and hand control to the TUI ───────
+    if args.gui:
+        gui_patched = ([bytearray(r) for r in nvram_bytes]
+                       if isinstance(nvram_bytes, list) else bytearray(nvram_bytes))
+
+        def _gui_apply(setting, new_val):
+            return write_setting_into(gui_patched, setting, stores, new_val)
+
+        def _gui_save():
+            return save_patched_image(
+                args.firmware if args.firmware else args.nvram,
+                bool(args.firmware), fw_bytes, nvram_regions, gui_patched)
+
+        try:
+            run_gui(ifr_text, stores, oneof_options, nvram_bytes, _gui_apply, _gui_save,
+                    glyph_mode="ascii" if args.ascii else "auto")
+        except KeyboardInterrupt:
+            sys.stdout.write(_SHOWCUR + C_RST + "\n")
+        return
+
     if args.dump_var:
         _do_dump_var(nvram_bytes, args.dump_var.upper())
 
@@ -2124,8 +3247,12 @@ EXAMPLE USAGE:
             title = "MODE 1  —  EFI Settings → NVRAM  (all)"
         else:
             terms = [t.strip() for t in args.terms.split(",") if t.strip()]
-            settings = grep_settings(ifr_text, terms, stores)
+            settings = grep_settings(ifr_text, terms, stores, search_help=args.search_help)
             title = f"MODE 1  —  EFI Settings → NVRAM  ({args.terms})"
+            n_help = getattr(grep_settings, "help_only_count", 0)
+            if n_help:
+                gprint(f"[i] {n_help} more setting(s) mention these terms only in their help text "
+                       f"(add --search-help to include them)")
         if not settings:
             sys.exit(f"{C_WARN}[!] No settings found{C_RST}")
         settings = [s for s in settings if s.prompt.strip()]
@@ -2158,36 +3285,11 @@ EXAMPLE USAGE:
         return int(raw_val, 16) if raw_val.lower().startswith("0x") else int(raw_val)
 
     def _apply_change(idx, new_val, patched):
-        s = settings[idx]; vs = stores.get(s.var_store_id)
-        if not vs:
+        s = settings[idx]
+        if not stores.get(s.var_store_id):
             print(f"  {C_ERR}No VarStore for setting {idx+1}.{C_RST}"); return False
-        target = _guid_str_to_bytes(vs.guid)
-        size_bytes = max(1, s.size // 8)
-        regions = patched if isinstance(patched, list) else [patched]
-        for region in regions:
-            n = len(region); live_off = deleted_off = None; search_pos = 0
-            while search_pos < n - 16:
-                guid_pos = bytes(region).find(target, search_pos)
-                if guid_pos < 0: break
-                search_pos = guid_pos + 1
-                hdr, name_start = _probe_var_header(bytes(region), guid_pos)
-                if hdr is None: continue
-                state = region[hdr + 2]
-                pos = name_start; name_chars = []
-                while pos + 1 < n:
-                    lo, hi = region[pos], region[pos+1]; pos += 2
-                    if lo == 0 and hi == 0: break
-                    name_chars.append(chr(lo) if hi == 0 else "?")
-                if "".join(name_chars) != vs.name: continue
-                write_off = pos + s.var_offset
-                if write_off + size_bytes > n: continue
-                if state == 0x3F: live_off = write_off
-                elif deleted_off is None: deleted_off = write_off
-            target_off = live_off if live_off is not None else deleted_off
-            if target_off is not None:
-                fmt_s = {1:"B",2:"<H",4:"<I",8:"<Q"}.get(size_bytes,"B")
-                region[target_off:target_off+size_bytes] = struct.pack(fmt_s, new_val)
-                s.current_value = new_val; return True
+        if write_setting_into(patched, s, stores, new_val):
+            return True
         print(f"  {C_ERR}Variable not found in NVRAM buffer.{C_RST}"); return False
 
     patched = [bytearray(r) for r in nvram_bytes] if isinstance(nvram_bytes, list) else bytearray(nvram_bytes)
@@ -2203,7 +3305,7 @@ EXAMPLE USAGE:
         if _apply_change(idx, new_val, patched):
             s = settings[idx]
             opts = _resolve_opts(s.widget_type, oneof_options, s.var_store_id, s.var_offset, s.var_store)
-            status = decode_value(new_val, opts)
+            status = decode_value(new_val, opts, s.widget_type)
             changes.append(f"[{idx+1}] {s.prompt}  →  {_fmt_value(new_val, s.size)}  ({status})")
             print(f"  Set [{idx+1}] {s.prompt} = {C_OK}{_fmt_value(new_val, s.size)}{C_RST}  ({C_STATUS}{status}{C_RST})")
     elif do_modify:
@@ -2229,7 +3331,7 @@ EXAMPLE USAGE:
             display = s.prompt if (not s.help_text or len(s.prompt) <= len(s.help_text)) else s.help_text
             help_to_show = s.help_text if (not s.help_text or len(s.prompt) <= len(s.help_text)) else s.prompt
             _mini_box(f"[{idx+1}] {display}", [
-                f"Current  : {C_OK}{cur}{C_RST}  ({C_STATUS}{decode_value(s.current_value, opts)}{C_RST})",
+                f"Current  : {C_OK}{cur}{C_RST}  ({C_STATUS}{decode_value(s.current_value, opts, s.widget_type)}{C_RST})",
                 f"Range    : 0x{s.min_val:X} – 0x{s.max_val:X}",
             ])
             if help_to_show:
@@ -2247,29 +3349,15 @@ EXAMPLE USAGE:
             if not (s.min_val <= new_val <= s.max_val):
                 print(f"  {C_WARN}Warning: outside valid range.{C_RST}")
             if _apply_change(idx, new_val, patched):
-                status = decode_value(new_val, opts)
+                status = decode_value(new_val, opts, s.widget_type)
                 changes.append(f"[{idx+1}] {s.prompt}  →  {_fmt_value(new_val, s.size)}  ({status})")
                 print(f"\n  New Value: {C_OK}{_fmt_value(new_val, s.size)}{C_RST}  ({C_STATUS}{status}{C_RST})\n")
 
     if changes:
-        if args.firmware:
-            src_p = Path(args.firmware)
-            out_path = src_p.parent / (src_p.stem + "_patched" + src_p.suffix)
-            for (off, size), region in zip(nvram_regions, patched):
-                fw_bytes[off:off + size] = region
-            out_path.write_bytes(bytes(fw_bytes))
-        else:
-            src_p = Path(args.nvram)
-            out_path = src_p.parent / (src_p.stem + "_patched" + src_p.suffix)
-            if isinstance(nvram_regions, list):
-                buf = bytearray(Path(args.nvram).read_bytes())
-                for (off, size), region in zip(nvram_regions, patched):
-                    buf[off:off + size] = region
-                out_path.write_bytes(bytes(buf))
-            else:
-                out_path.write_bytes(bytes(patched))
+        out_path = save_patched_image(
+            args.firmware if args.firmware else args.nvram,
+            bool(args.firmware), fw_bytes, nvram_regions, patched)
         print(f"\n{C_OK}  Saved → {out_path}{C_RST}")
-        #for c in changes: print(f"    {c}")
         print()
 
 
